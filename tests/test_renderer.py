@@ -5,7 +5,7 @@ import os
 
 # Add src directory to path to import renderer
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../src')))
-from renderer import GraphRenderer, format_size
+from renderer import MAX_OTHER_TENSORS, GraphRenderer, format_layer_ranges, format_size
 
 class TestGraphRenderer(unittest.TestCase):
 
@@ -150,14 +150,63 @@ class TestGraphRenderer(unittest.TestCase):
         # Check for the correct title
         self.assertIn("--- Layer Details (Structures Vary) ---", label)
 
-        # Check for Layer 1's details (left-aligned)
+        # The first structure is listed in full (left-aligned)
         self.assertIn("Layer 1: 100 B\\l", label)
         self.assertIn("• attn: [10] (100 B)\\l", label)
 
-        # Check for Layer 2's details (separated by a newline)
-        self.assertIn("\\n\\nLayer 2: 200 B\\l", label)
+        # Later structures list only what differs from the first
+        self.assertIn("Layer 2: 200 B. Differs from layer 1:\\l", label)
         self.assertIn("• ffn_1: [20] (100 B)\\l", label)
         self.assertIn("• ffn_2: [20] (100 B)\\l", label)
+        self.assertIn("• attn: not present\\l", label)
+
+    @patch('renderer.graphviz.Digraph')
+    def test_varied_layers_are_grouped_by_structure(self, MockDigraph):
+        """Alternating structures produce one block each, not one block per layer."""
+        def layer(index, size):
+            return {
+                'index': index, 'size': size, 'structure_signature': size,
+                'tensors': [
+                    {'name': f'blk.{index}.norm', 'shape': [4], 'size_bytes': 16},
+                    {'name': f'blk.{index}.attn', 'shape': [8, 8], 'size_bytes': size},
+                ]
+            }
+
+        data = dict(self.analysis_data, layers=[layer(i, 100 if i % 2 else 200) for i in range(41)])
+        renderer = GraphRenderer(data)
+        renderer._render_layer_stack_summary()
+        label = MockDigraph.return_value.node.call_args.kwargs['label']
+
+        self.assertEqual(label.count('attn:'), 2)
+        self.assertEqual(label.count('norm:'), 1)  # identical in both groups, so listed once
+
+    def test_format_layer_ranges(self):
+        self.assertEqual(format_layer_ranges([4]), "Layer 4")
+        self.assertEqual(format_layer_ranges([1, 2, 3, 7, 9, 10]), "Layers 1-3, 7, 9-10")
+
+    def test_other_tensors_are_drawn(self):
+        """Tensors outside the known groups appear in the diagram, and a long list is counted."""
+        extra = 5
+        data = dict(self.analysis_data, miscellaneous=[
+            {'name': f'v.patch_{i}', 'shape': [2], 'size_bytes': 8} for i in range(MAX_OTHER_TENSORS + extra)
+        ])
+        renderer = GraphRenderer(data)
+        renderer._build_graph()
+        source = renderer.dot.source
+
+        self.assertIn(f"Other Tensors ({MAX_OTHER_TENSORS + extra}, 136 B)", source)
+        self.assertIn("v.patch_0", source)
+        self.assertNotIn(f"v.patch_{MAX_OTHER_TENSORS}", source)
+        self.assertIn(f"and {extra} more (40 B)", source)
+
+    @patch('renderer.graphviz.Digraph')
+    def test_graph_is_built_once(self, MockDigraph):
+        """Displaying and then saving must not add every node and edge twice."""
+        renderer = GraphRenderer(self.analysis_data)
+        renderer._build_graph = MagicMock()
+        renderer.render()
+        renderer.render(save_path='out.png')
+        renderer._build_graph.assert_called_once()
 
 if __name__ == '__main__':
     unittest.main()

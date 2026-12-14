@@ -1,5 +1,11 @@
+import os
+from collections import Counter
+from typing import Any, Dict, List, Optional
+
 import graphviz
-from typing import Dict, Any, Optional
+
+# Tensors outside every known group are drawn one by one up to this many, then counted.
+MAX_OTHER_TENSORS = 12
 
 def format_size(size_bytes: int) -> str:
     """Formats size in bytes to KB, MB, or GB with increased precision."""
@@ -12,11 +18,23 @@ def format_size(size_bytes: int) -> str:
     else:
         return f"{size_bytes/1024**3:.2f} GB"
 
+def format_layer_ranges(indices: List[int]) -> str:
+    """Formats sorted layer indices compactly, e.g. [1, 2, 3, 7] as 'Layers 1-3, 7'."""
+    ranges: List[List[int]] = []
+    for index in indices:
+        if ranges and index == ranges[-1][1] + 1:
+            ranges[-1][1] = index
+        else:
+            ranges.append([index, index])
+    text = ', '.join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
+    return f"{'Layer' if len(indices) == 1 else 'Layers'} {text}"
+
 class GraphRenderer:
     """Renders the GGUF analysis data into a visual graph."""
 
     def __init__(self, analysis_data: Dict[str, Any]):
         self.data = analysis_data
+        self._built = False
         self.dot = graphviz.Digraph(comment='GGUF Model Architecture')
         self.dot.attr(rankdir='TB', splines='ortho', nodesep='0.8', ranksep='1.2')
         self.dot.attr('node', shape='box', style='rounded,filled', fillcolor='lightblue')
@@ -62,56 +80,88 @@ class GraphRenderer:
         num_layers = len(remaining_layers)
         total_size = sum(layer['size'] for layer in remaining_layers)
 
-        from collections import Counter
+        groups = self._group_by_structure(remaining_layers)
 
-        # --- Structure Signature Analysis ---
-        first_sig = remaining_layers[0].get('structure_signature')
-        all_same_structure = all(layer.get('structure_signature') == first_sig for layer in remaining_layers)
-
-        details_label = ""
-        if all_same_structure and first_sig:
-            # All layers are the same, show a consolidated summary
-            # The signature is (internal_name, shape, type). We only want the shape.
-            shapes = [s[1] for s in first_sig]
-            shape_counts = Counter(shapes)
-            shape_summary = [f"{count}x {' x '.join(map(str, shape))}" for shape, count in sorted(shape_counts.items())]
-
-            size_summary = [f"Layer {layer['index']}: {format_size(layer['size'])}" for layer in remaining_layers]
-
-            details_label = (
-                f"--- Common Tensor Shapes ---\\n"
-                f"{'\\n'.join(shape_summary)}\\n"
-                f"--- Individual Layer Sizes ---\\n"
-                f"{'\\n'.join(size_summary)}\\n"
-            )
+        if len(groups) == 1:
+            # All layers share one structure: list the shapes once, then each layer's size.
+            shape_counts = Counter(tuple(t['shape']) for t in remaining_layers[0]['tensors'])
+            shapes = [f"{count}x {' x '.join(map(str, shape))}" for shape, count in sorted(shape_counts.items())]
+            sizes = [f"Layer {layer['index']}: {format_size(layer['size'])}" for layer in remaining_layers]
+            lines = ['--- Common Tensor Shapes ---', *shapes, '--- Individual Layer Sizes ---', *sizes]
+            details = ''.join(line + '\\n' for line in lines)
         else:
-            # Layers differ, show a detailed tensor breakdown for each.
-            # This provides full transparency and avoids confusing summaries.
-            layer_details = []
-            for layer in remaining_layers:
-                # Use left-alignment for clean, readable blocks of text.
-                size_info = f"Layer {layer['index']}: {format_size(layer['size'])}\\l"
-                tensor_breakdown = [size_info]
-                # Sort tensors by name for consistent ordering.
-                for tensor in sorted(layer['tensors'], key=lambda t: t['name']):
-                    internal_name = tensor['name'].split('.', 2)[-1]
-                    shape_str = 'x'.join(map(str, tensor['shape']))
-                    size_str = format_size(tensor['size_bytes'])
-                    tensor_breakdown.append(f"  • {internal_name}: [{shape_str}] ({size_str})\\l")
-                layer_details.append('\\n'.join(tensor_breakdown))
-
-            details_label = (
-                f"--- Layer Details (Structures Vary) ---\\n"
-                f"{'\\n\\n'.join(layer_details)}\\n" # Separate layers with a blank line for readability.
-            )
+            details = self._describe_groups(groups)
 
         label = (
             f"Stack of {num_layers} Layers\\n"
-            f"{details_label}"
+            f"{details}"
             f"------------------------------\\n"
             f"Total Stack Size: {format_size(total_size)}"
         )
         self.dot.node('layer_stack_summary', label=label, shape='box3d', fillcolor='moccasin', fontsize='10')
+
+    @staticmethod
+    def _group_by_structure(layers: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+        """Groups layers with the same tensor names, shapes and types, in order of first appearance."""
+        groups: Dict[Any, List[Dict[str, Any]]] = {}
+        for layer in layers:
+            groups.setdefault(layer.get('structure_signature'), []).append(layer)
+        return list(groups.values())
+
+    @staticmethod
+    def _describe_tensors(layer: Dict[str, Any]) -> Dict[str, str]:
+        """Maps each tensor's name inside the layer to its shape, type and size."""
+        described = {}
+        for tensor in sorted(layer['tensors'], key=lambda t: t['name']):
+            shape = 'x'.join(map(str, tensor['shape']))
+            type_name = getattr(tensor.get('tensor_type'), 'name', None)
+            type_text = f" {type_name}" if type_name else ""
+            internal_name = tensor['name'].split('.', 2)[-1]
+            described[internal_name] = f"[{shape}]{type_text} ({format_size(tensor['size_bytes'])})"
+        return described
+
+    def _describe_groups(self, groups: List[List[Dict[str, Any]]]) -> str:
+        """
+        Describes layers whose structures vary, one block per distinct structure.
+
+        The first block lists every tensor. Later blocks list only what differs from it, so a
+        model with mixed quantization stays readable.
+        """
+        reference = groups[0][0]
+        baseline = self._describe_tensors(reference)
+        blocks = []
+        for group in groups:
+            each = " each" if len(group) > 1 else ""
+            title = f"{format_layer_ranges([layer['index'] for layer in group])}: {format_size(group[0]['size'])}{each}"
+            tensors = self._describe_tensors(group[0])
+            if group is groups[0]:
+                lines = [title] + [f"  • {name}: {text}" for name, text in tensors.items()]
+            else:
+                lines = [f"{title}. Differs from layer {reference['index']}:"]
+                lines += [f"  • {name}: {text}" for name, text in tensors.items() if baseline.get(name) != text]
+                lines += [f"  • {name}: not present" for name in baseline if name not in tensors]
+            blocks.append(''.join(line + '\\l' for line in lines))
+        return '--- Layer Details (Structures Vary) ---\\n' + '\\n'.join(blocks) + '\\n'
+
+    def _render_miscellaneous(self):
+        """Renders tensors that match no known group, so nothing is left out without notice."""
+        misc = self.data.get('miscellaneous') or []
+        if not misc:
+            return
+
+        shown, hidden = misc[:MAX_OTHER_TENSORS], misc[MAX_OTHER_TENSORS:]
+        total_size = format_size(sum(t['size_bytes'] for t in misc))
+        with self.dot.subgraph(name="cluster_miscellaneous") as c:
+            c.attr(label=f"Other Tensors ({len(misc)}, {total_size})", style='filled', fillcolor='mistyrose')
+            for tensor in shown:
+                self._add_tensor_node(tensor, c)
+            names = [t['name'] for t in shown]
+            if hidden:
+                hidden_size = format_size(sum(t['size_bytes'] for t in hidden))
+                c.node('other_tensors_hidden', label=f"and {len(hidden)} more ({hidden_size})")
+                names.append('other_tensors_hidden')
+            for above, below in zip(names, names[1:]):
+                c.edge(above, below, style='invis')
 
     def _build_graph(self):
         """Constructs the graphviz graph object from the analysis data."""
@@ -132,6 +182,9 @@ class GraphRenderer:
             c.attr(label="Output Tensors", style='filled', fillcolor='whitesmoke')
             for tensor in self.data['globals_post']:
                 self._add_tensor_node(tensor, c)
+
+        # Anything that matched none of the groups above
+        self._render_miscellaneous()
 
         # --- Connect the main components ---
         if not self.data['layers']:
@@ -171,12 +224,15 @@ class GraphRenderer:
         Generates the diagram. If save_path is provided, it saves to a file.
         Otherwise, it displays the diagram in the default image viewer.
         """
-        self._build_graph()
+        # The GUI renders once to display and again to save, so build only the first time.
+        if not self._built:
+            self._build_graph()
+            self._built = True
         try:
             if save_path:
                 # The render method adds the extension, so we pass the path without it
                 # to avoid a double extension (e.g., 'model.png.png').
-                path_without_ext = save_path.rsplit('.', 1)[0] if '.' in save_path else save_path
+                path_without_ext = os.path.splitext(save_path)[0]
                 output_filename = self.dot.render(path_without_ext, format='png', view=False, cleanup=True)
                 print(f"Diagram saved to {output_filename}")
             else:

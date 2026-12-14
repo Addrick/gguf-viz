@@ -22,6 +22,9 @@ def run_cli(args):
         print(f"Total Parameters: {total_params / 1e9:.2f} B")
         print(f"Total Size:       {format_size(total_size_bytes)}")
         print(f"Layer Count:      {layer_count}")
+        other_count = len(analysis_data['miscellaneous'])
+        if other_count:
+            print(f"Other Tensors:    {other_count} (outside the known groups)")
         print("--------------------------\n")
 
         # 3. Render the diagram
